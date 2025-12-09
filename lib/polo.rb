@@ -46,14 +46,10 @@ module Polo
   end
 
   # Public: Streaming version of explore that yields SQL statements in batches.
-  # Uses find_in_batches to process records AND associations in memory-efficient chunks.
-  #
-  # This method streams both:
-  # 1. Base records in batches (when multiple IDs provided)
-  # 2. Associations for each record in batches (handles large association trees)
+  # Uses find_in_batches to process records and associations in memory-efficient chunks.
   #
   # base_class - An ActiveRecord::Base class for the seed record.
-  # id - An ID or array of IDs to find records (optional, nil streams all records).
+  # id - An ID or array of IDs used to find the desired seed records.
   # dependencies - Association dependency tree (same format as explore).
   # batch_size - Number of records to process per batch (default: 1000).
   #

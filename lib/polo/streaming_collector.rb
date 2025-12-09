@@ -9,10 +9,12 @@ module Polo
       @seen_records = seen_records
     end
 
-    # Public: Collects records from the database and yields RECORDS
+    # Public: Collects records from the database by traversing the dependency tree
+    # and yields them in batches.
     #
     # batch_size - The number of records to collect per batch (default: 1000).
-    # block - A block that will be yielded with an array of ActiveRecord objects for each batch.
+    #
+    # Yields arrays of ActiveRecord objects or hashes (for join table records).
     #
     def collect_stream(batch_size: BATCH_SIZE, &block)
       record = @base_class.find_by(@base_class.primary_key => @id)

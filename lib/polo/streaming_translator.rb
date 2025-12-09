@@ -6,10 +6,10 @@ module Polo
   class StreamingTranslator
     include Obfuscator
 
-    # Public: Creates a new StreamingTranslator
+    # Public: Creates a new Polo::StreamingTranslator
     #
-    # records - An array of ActiveRecord objects
-    # configuration - Polo configuration
+    # records - An array of ActiveRecord objects or hashes (for join table records).
+    # configuration - Polo configuration.
     #
     def initialize(records, configuration = Configuration.new)
       @records = records
