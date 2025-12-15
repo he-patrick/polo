@@ -142,9 +142,14 @@ module Polo
 
         yield new_through_records if new_through_records.any?
 
-        source_ids = through_batch.map { |tr| tr.send(source_reflection.foreign_key) }.compact.uniq
         source_class = source_reflection.klass
-        source_records = source_class.where(source_class.primary_key => source_ids).to_a
+        source_records = if source_reflection.belongs_to?
+          source_ids = through_batch.map { |tr| tr.send(source_reflection.foreign_key) }.compact.uniq
+          source_class.where(source_class.primary_key => source_ids).to_a
+        else
+          through_ids = through_batch.map { |tr| tr.send(tr.class.primary_key) }.compact.uniq
+          source_class.where(source_reflection.foreign_key => through_ids).to_a
+        end
 
         new_source_records = source_records.reject { |r| seen?(r) }
         new_source_records.each { |r| mark_seen(r) }
