@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - 'ph/PSRE-103-setup-workflow'
+      - 'ph/PSRE-103-implement-streaming-support'
 
 jobs:
   publish_gem:
