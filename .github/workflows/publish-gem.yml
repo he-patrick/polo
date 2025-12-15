@@ -1,0 +1,35 @@
+name: Publish Polo Gem to Artifactory (Manual)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'ph/PSRE-103-setup-workflow'
+
+jobs:
+  publish_gem:
+    name: Publish gem to Artifactory
+    runs-on: artifacts-runner
+    container:
+      image: ruby:3.2
+      volumes:
+        - /vault/secrets:/vault/secrets
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v3
+        with:
+          ref: ${{ github.ref }}
+
+      - name: Mark repo as safe for git
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Verify Ruby is available
+        run: |
+          ruby --version
+          bundle --version
+
+      - name: Publish to Artifactory
+        run: |
+          source /vault/secrets/gems-authors || true
+          bash ./.github/scripts/publish-gem.sh "$gems_authors_username" "$gems_authors_access_token"
+        shell: bash
