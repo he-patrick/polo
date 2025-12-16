@@ -114,7 +114,7 @@ module Polo
 
     def initialize(base_class, id, dependencies, configuration, batch_size)
       @base_class = base_class
-      @id = id
+      @ids = Array(id)
       @dependencies = dependencies
       @configuration = configuration
       @batch_size = batch_size
@@ -123,24 +123,16 @@ module Polo
     end
 
     def stream(&block)
-      scope.find_in_batches(batch_size: @batch_size) do |batch_records|
-        batch_records.each do |record|
-          record_key = "#{record.class.name}_#{record.send(record.class.primary_key)}"
-          next if @seen_records[record_key]
-          @seen_records[record_key] = true
+      collector = StreamingCollector.new(
+        @base_class,
+        @ids,
+        @dependencies,
+        @seen_records
+      )
 
-          collector = StreamingCollector.new(
-            @base_class,
-            record.send(@base_class.primary_key),
-            @dependencies,
-            @seen_records
-          )
-
-          collector.collect_stream(batch_size: @batch_size) do |records|
-            @buffer.concat(records)
-            flush_buffer(&block) if @buffer.size >= @batch_size
-          end
-        end
+      collector.collect_stream(batch_size: @batch_size) do |records|
+        @buffer.concat(records)
+        flush_buffer(&block) if @buffer.size >= @batch_size
       end
 
       flush_buffer(&block) if @buffer.any?
@@ -154,10 +146,6 @@ module Polo
       statements = StreamingTranslator.new(@buffer, @configuration).translate
       yield statements unless statements.empty?
       @buffer = []
-    end
-
-    def scope
-      @base_class.where(@base_class.primary_key => @id)
     end
   end
 end
