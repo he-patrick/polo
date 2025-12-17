@@ -30,6 +30,8 @@ jobs:
 
       - name: Publish to Artifactory
         run: |
-          source /vault/secrets/gems-authors || true
+          while IFS='=' read -r key value; do
+            [[ -n "$value" ]] && export "$key=$value"
+          done < /vault/secrets/gems-authors
           bash ./.github/scripts/publish-gem.sh
         shell: bash
