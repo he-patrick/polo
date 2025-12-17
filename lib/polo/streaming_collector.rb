@@ -47,26 +47,59 @@ module Polo
         reflection = records.first.class.reflect_on_association(assoc_name)
         next unless reflection
 
-        begin
-          case reflection.macro
-          when :belongs_to
-            traverse_belongs_to(records, reflection, nested_deps, batch_size, &block)
-          when :has_one
-            traverse_has_one(records, reflection, nested_deps, batch_size, &block)
-          when :has_many
-            traverse_has_many(records, reflection, nested_deps, batch_size, &block)
-          when :has_and_belongs_to_many
-            traverse_habtm(records, reflection, nested_deps, batch_size, &block)
-          end
-        rescue => e
-          warn "[Polo] Error traversing '#{assoc_name}' on #{records.first.class}: #{e.message}"
+        case reflection.macro
+        when :belongs_to
+          traverse_belongs_to(records, reflection, nested_deps, batch_size, &block)
+        when :has_one
+          traverse_has_one(records, reflection, nested_deps, batch_size, &block)
+        when :has_many
+          traverse_has_many(records, reflection, nested_deps, batch_size, &block)
+        when :has_and_belongs_to_many
+          traverse_habtm(records, reflection, nested_deps, batch_size, &block)
         end
       end
     end
 
     def traverse_belongs_to(records, reflection, nested_deps, batch_size, &block)
-      return if reflection.polymorphic?
+      if reflection.polymorphic?
+        traverse_polymorphic_belongs_to(records, reflection, nested_deps, batch_size, &block)
+      else
+        traverse_regular_belongs_to(records, reflection, nested_deps, batch_size, &block)
+      end
+    end
 
+    def traverse_polymorphic_belongs_to(records, reflection, nested_deps, batch_size, &block)
+      foreign_key = reflection.foreign_key
+      foreign_type = reflection.foreign_type
+
+      records_by_type = records.group_by { |r| r.send(foreign_type) }
+
+      records_by_type.each do |type_name, typed_records|
+        next if type_name.nil?
+
+        begin
+          klass = type_name.constantize
+        rescue ActiveRecord::StatementInvalid, NameError
+          # Unknown type or invalid table, skip
+          next
+        end
+
+        foreign_keys = typed_records.map { |r| r.send(foreign_key) }.compact.uniq
+        next if foreign_keys.empty?
+
+        foreign_keys.each_slice(batch_size) do |fk_batch|
+          associated = klass.where(klass.primary_key => fk_batch).to_a
+          new_records = associated.reject { |r| seen?(r) }
+          new_records.each { |r| mark_seen(r) }
+
+          yield new_records if new_records.any?
+
+          traverse_batch_associations(new_records, nested_deps, batch_size, &block) if nested_deps.any?
+        end
+      end
+    end
+
+    def traverse_regular_belongs_to(records, reflection, nested_deps, batch_size, &block)
       foreign_keys = records.map { |r| r.send(reflection.foreign_key) }.compact.uniq
       return if foreign_keys.empty?
 
@@ -140,7 +173,7 @@ module Polo
       klass = reflection.klass
       fk = reflection.foreign_key
 
-      klass.where(fk => parent_ids).find_in_batches(batch_size: batch_size) do |batch|
+      batch_find(klass.where(fk => parent_ids), batch_size) do |batch|
         new_records = batch.reject { |r| seen?(r) }
         new_records.each { |r| mark_seen(r) }
 
@@ -163,7 +196,7 @@ module Polo
       through_class = through_reflection.klass
       through_fk = through_reflection.foreign_key
 
-      through_class.where(through_fk => parent_ids).find_in_batches(batch_size: batch_size) do |through_batch|
+      batch_find(through_class.where(through_fk => parent_ids), batch_size) do |through_batch|
         new_through = through_batch.reject { |r| seen?(r) }
         new_through.each { |r| mark_seen(r) }
         yield new_through if new_through.any?
@@ -194,7 +227,7 @@ module Polo
         through_ids = through_records.map { |tr| tr.send(tr.class.primary_key) }.compact.uniq
         return if through_ids.empty?
 
-        source_class.where(source_reflection.foreign_key => through_ids).find_in_batches(batch_size: batch_size) do |batch|
+        batch_find(source_class.where(source_reflection.foreign_key => through_ids), batch_size) do |batch|
           new_records = batch.reject { |r| seen?(r) }
           new_records.each { |r| mark_seen(r) }
 
@@ -217,11 +250,13 @@ module Polo
       connection = klass.connection
 
       parent_ids.each_slice(batch_size) do |id_batch|
-        join_rows = connection.select_all(
+        sql = ActiveRecord::Base.sanitize_sql_array([
           "SELECT #{connection.quote_column_name(foreign_key)}, #{connection.quote_column_name(association_foreign_key)} " \
           "FROM #{connection.quote_table_name(join_table)} " \
-          "WHERE #{connection.quote_column_name(foreign_key)} IN (#{id_batch.map { |id| connection.quote(id) }.join(',')})"
-        ).to_a
+          "WHERE #{connection.quote_column_name(foreign_key)} IN (?)",
+          id_batch
+        ])
+        join_rows = connection.select_all(sql).to_a
 
         join_records = join_rows.map do |row|
           record_id = row[foreign_key.to_s]
@@ -243,13 +278,31 @@ module Polo
         yield join_records if join_records.any?
 
         assoc_ids = join_rows.map { |row| row[association_foreign_key.to_s] }.compact.uniq
-        klass.where(klass.primary_key => assoc_ids).find_in_batches(batch_size: batch_size) do |batch|
+        batch_find(klass.where(klass.primary_key => assoc_ids), batch_size) do |batch|
           new_records = batch.reject { |r| seen?(r) }
           new_records.each { |r| mark_seen(r) }
 
           yield new_records if new_records.any?
 
           traverse_batch_associations(new_records, nested_deps, batch_size, &block) if nested_deps.any?
+        end
+      end
+    end
+
+    def batch_find(relation, batch_size, &block)
+      klass = relation.klass
+      primary_key = klass.primary_key
+
+      if primary_key.present? && klass.column_names.include?(primary_key.to_s)
+        relation.find_in_batches(batch_size: batch_size, &block)
+      else
+        offset = 0
+        loop do
+          batch = relation.limit(batch_size).offset(offset).to_a
+          break if batch.empty?
+          yield batch
+          break if batch.size < batch_size
+          offset += batch_size
         end
       end
     end

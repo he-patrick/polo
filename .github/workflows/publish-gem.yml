@@ -31,5 +31,5 @@ jobs:
       - name: Publish to Artifactory
         run: |
           source /vault/secrets/gems-authors || true
-          bash ./.github/scripts/publish-gem.sh "$gems_authors_username" "$gems_authors_access_token"
+          bash ./.github/scripts/publish-gem.sh
         shell: bash

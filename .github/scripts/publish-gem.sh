@@ -2,8 +2,8 @@
 
 set -eou pipefail
 
-ARTIFACTORY_USER=$1
-ARTIFACTORY_TOKEN=$2
+ARTIFACTORY_USER="${gems_authors_username}"
+ARTIFACTORY_TOKEN="${gems_authors_access_token}"
 
 echo "Configuring Artifactory credentials in gem tool"
 mkdir -p ~/.gem
