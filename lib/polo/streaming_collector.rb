@@ -72,29 +72,17 @@ module Polo
       foreign_key = reflection.foreign_key
       foreign_type = reflection.foreign_type
 
-      records_by_type = records.group_by { |r| r.send(foreign_type) }
-
-      records_by_type.each do |type_name, typed_records|
+      records.group_by { |r| r.send(foreign_type) }.each do |type_name, typed_records|
         next if type_name.nil?
 
-        begin
-          klass = type_name.constantize
-        rescue ActiveRecord::StatementInvalid, NameError
-          # Unknown type or invalid table, skip
-          next
-        end
+        klass = type_name.constantize rescue next
 
         foreign_keys = typed_records.map { |r| r.send(foreign_key) }.compact.uniq
         next if foreign_keys.empty?
 
         foreign_keys.each_slice(batch_size) do |fk_batch|
           associated = klass.where(klass.primary_key => fk_batch).to_a
-          new_records = associated.reject { |r| seen?(r) }
-          new_records.each { |r| mark_seen(r) }
-
-          yield new_records if new_records.any?
-
-          traverse_batch_associations(new_records, nested_deps, batch_size, &block) if nested_deps.any?
+          emit_and_traverse(associated, nested_deps, batch_size, &block)
         end
       end
     end
@@ -106,12 +94,7 @@ module Polo
       klass = reflection.klass
       foreign_keys.each_slice(batch_size) do |fk_batch|
         associated = klass.where(klass.primary_key => fk_batch).to_a
-        new_records = associated.reject { |r| seen?(r) }
-        new_records.each { |r| mark_seen(r) }
-
-        yield new_records if new_records.any?
-
-        traverse_batch_associations(new_records, nested_deps, batch_size, &block) if nested_deps.any?
+        emit_and_traverse(associated, nested_deps, batch_size, &block)
       end
     end
 
@@ -124,37 +107,39 @@ module Polo
     end
 
     def traverse_has_one_direct(records, reflection, nested_deps, batch_size, &block)
-      parent_ids = records.map { |r| r.send(r.class.primary_key) }.compact.uniq
+      parent_ids = primary_keys(records)
       return if parent_ids.empty?
 
-      klass = reflection.klass
-      fk = reflection.foreign_key
-
-      associated = klass.where(fk => parent_ids).to_a
-      new_records = associated.reject { |r| seen?(r) }
-      new_records.each { |r| mark_seen(r) }
-
-      yield new_records if new_records.any?
-
-      traverse_batch_associations(new_records, nested_deps, batch_size, &block) if nested_deps.any?
+      associated = reflection.klass.where(reflection.foreign_key => parent_ids).to_a
+      emit_and_traverse(associated, nested_deps, batch_size, &block)
     end
 
     def traverse_has_one_through(records, reflection, nested_deps, batch_size, &block)
       through_reflection = reflection.through_reflection
       source_reflection = reflection.source_reflection
       return unless through_reflection && source_reflection
-      return if through_reflection.options[:polymorphic] || source_reflection.options[:polymorphic]
 
-      parent_ids = records.map { |r| r.send(r.class.primary_key) }.compact.uniq
-      through_class = through_reflection.klass
-      through_fk = through_reflection.foreign_key
+      if through_reflection.macro == :has_and_belongs_to_many
+        return traverse_habtm_then_source(records, through_reflection, source_reflection, nested_deps, batch_size, &block)
+      end
 
-      through_records = through_class.where(through_fk => parent_ids).to_a
+      if through_reflection.through_reflection?
+        traverse_method = through_reflection.macro == :has_many ? :traverse_has_many_through : :traverse_has_one_through
+        expected_class = through_reflection.klass
+        return send(traverse_method, records, through_reflection, {}, batch_size) do |through_batch|
+          next unless through_batch.first.is_a?(ActiveRecord::Base)
+          next unless through_batch.first.is_a?(expected_class)
+          load_source_records(through_batch, source_reflection, nested_deps, batch_size, &block)
+        end
+      end
+
+      through_records = load_through_records(records, through_reflection)
+      return if through_records.empty?
+
       new_through = through_records.reject { |r| seen?(r) }
       new_through.each { |r| mark_seen(r) }
       yield new_through if new_through.any?
 
-      return if through_records.empty?
       load_source_records(through_records, source_reflection, nested_deps, batch_size, &block)
     end
 
@@ -167,19 +152,11 @@ module Polo
     end
 
     def traverse_has_many_direct(records, reflection, nested_deps, batch_size, &block)
-      parent_ids = records.map { |r| r.send(r.class.primary_key) }.compact.uniq
+      parent_ids = primary_keys(records)
       return if parent_ids.empty?
 
-      klass = reflection.klass
-      fk = reflection.foreign_key
-
-      batch_find(klass.where(fk => parent_ids), batch_size) do |batch|
-        new_records = batch.reject { |r| seen?(r) }
-        new_records.each { |r| mark_seen(r) }
-
-        yield new_records if new_records.any?
-
-        traverse_batch_associations(new_records, nested_deps, batch_size, &block) if nested_deps.any?
+      batch_find(reflection.klass.where(reflection.foreign_key => parent_ids), batch_size) do |batch|
+        emit_and_traverse(batch, nested_deps, batch_size, &block)
       end
     end
 
@@ -187,16 +164,32 @@ module Polo
       through_reflection = reflection.through_reflection
       source_reflection = reflection.source_reflection
       return unless through_reflection && source_reflection
-      return if through_reflection.options[:polymorphic]
-      return if source_reflection.options[:polymorphic]
 
-      parent_ids = records.map { |r| r.send(r.class.primary_key) }.compact.uniq
-      return if parent_ids.empty?
+      if through_reflection.macro == :has_and_belongs_to_many
+        return traverse_habtm_then_source(records, through_reflection, source_reflection, nested_deps, batch_size, &block)
+      end
+
+      if through_reflection.through_reflection?
+        expected_class = through_reflection.klass
+        return traverse_has_many_through(records, through_reflection, {}, batch_size) do |through_batch|
+          next unless through_batch.first.is_a?(ActiveRecord::Base)
+          next unless through_batch.first.is_a?(expected_class)
+          load_source_records(through_batch, source_reflection, nested_deps, batch_size, &block)
+        end
+      end
 
       through_class = through_reflection.klass
-      through_fk = through_reflection.foreign_key
+      relation = if through_reflection.belongs_to?
+        through_ids = records.map { |r| r.send(through_reflection.foreign_key) }.compact.uniq
+        return if through_ids.empty?
+        through_class.where(through_class.primary_key => through_ids)
+      else
+        parent_ids = primary_keys(records)
+        return if parent_ids.empty?
+        through_class.where(through_reflection.foreign_key => parent_ids)
+      end
 
-      batch_find(through_class.where(through_fk => parent_ids), batch_size) do |through_batch|
+      batch_find(relation, batch_size) do |through_batch|
         new_through = through_batch.reject { |r| seen?(r) }
         new_through.each { |r| mark_seen(r) }
         yield new_through if new_through.any?
@@ -205,8 +198,40 @@ module Polo
       end
     end
 
+    def traverse_habtm_then_source(records, through_reflection, source_reflection, nested_deps, batch_size, &block)
+      traverse_habtm(records, through_reflection, {}, batch_size) do |through_batch|
+        next unless through_batch.first.is_a?(ActiveRecord::Base)
+        load_source_records(through_batch, source_reflection, nested_deps, batch_size, &block)
+      end
+    end
+
+    def load_through_records(records, through_reflection)
+      through_class = through_reflection.klass
+
+      if through_reflection.belongs_to?
+        through_ids = records.map { |r| r.send(through_reflection.foreign_key) }.compact.uniq
+        return [] if through_ids.empty?
+        through_class.where(through_class.primary_key => through_ids).to_a
+      else
+        parent_ids = primary_keys(records)
+        return [] if parent_ids.empty?
+        through_class.where(through_reflection.foreign_key => parent_ids).to_a
+      end
+    end
+
     def load_source_records(through_records, source_reflection, nested_deps, batch_size, &block)
-      return if source_reflection.options[:polymorphic]
+      if source_reflection.macro == :has_and_belongs_to_many
+        return load_habtm_source_records(through_records, source_reflection, nested_deps, batch_size, &block)
+      end
+
+      if source_reflection.options[:polymorphic]
+        return load_polymorphic_source_records(through_records, source_reflection, nested_deps, batch_size, &block)
+      end
+
+      if source_reflection.through_reflection?
+        traverse_method = source_reflection.macro == :has_many ? :traverse_has_many_through : :traverse_has_one_through
+        return send(traverse_method, through_records, source_reflection, nested_deps, batch_size, &block)
+      end
 
       source_class = source_reflection.klass
 
@@ -216,77 +241,113 @@ module Polo
 
         source_ids.each_slice(batch_size) do |id_batch|
           source_records = source_class.where(source_class.primary_key => id_batch).to_a
-          new_records = source_records.reject { |r| seen?(r) }
-          new_records.each { |r| mark_seen(r) }
-
-          yield new_records if new_records.any?
-
-          traverse_batch_associations(new_records, nested_deps, batch_size, &block) if nested_deps.any?
+          emit_and_traverse(source_records, nested_deps, batch_size, &block)
         end
       else
-        through_ids = through_records.map { |tr| tr.send(tr.class.primary_key) }.compact.uniq
+        through_ids = primary_keys(through_records)
         return if through_ids.empty?
 
         batch_find(source_class.where(source_reflection.foreign_key => through_ids), batch_size) do |batch|
-          new_records = batch.reject { |r| seen?(r) }
-          new_records.each { |r| mark_seen(r) }
-
-          yield new_records if new_records.any?
-
-          traverse_batch_associations(new_records, nested_deps, batch_size, &block) if nested_deps.any?
+          emit_and_traverse(batch, nested_deps, batch_size, &block)
         end
       end
     end
 
-    def traverse_habtm(records, reflection, nested_deps, batch_size, &block)
-      join_table = reflection.join_table
-      foreign_key = reflection.foreign_key
-      association_foreign_key = reflection.association_foreign_key
+    def load_polymorphic_source_records(through_records, source_reflection, nested_deps, batch_size, &block)
+      foreign_key = source_reflection.foreign_key
+      foreign_type = source_reflection.foreign_type
 
-      parent_ids = records.map { |r| r.send(r.class.primary_key) }.compact.uniq
+      through_records.group_by { |r| r.send(foreign_type) }.each do |type_name, typed_records|
+        next if type_name.nil?
+        klass = type_name.constantize rescue next
+
+        source_ids = typed_records.map { |r| r.send(foreign_key) }.compact.uniq
+        next if source_ids.empty?
+
+        source_ids.each_slice(batch_size) do |id_batch|
+          source_records = klass.where(klass.primary_key => id_batch).to_a
+          emit_and_traverse(source_records, nested_deps, batch_size, &block)
+        end
+      end
+    end
+
+    def load_habtm_source_records(through_records, source_reflection, nested_deps, batch_size, &block)
+      through_ids = primary_keys(through_records)
+      return if through_ids.empty?
+
+      process_habtm_join_table(
+        through_ids,
+        source_reflection.join_table,
+        source_reflection.foreign_key,
+        source_reflection.association_foreign_key,
+        source_reflection.klass,
+        nested_deps,
+        batch_size,
+        &block
+      )
+    end
+
+    def traverse_habtm(records, reflection, nested_deps, batch_size, &block)
+      parent_ids = primary_keys(records)
       return if parent_ids.empty?
 
-      klass = reflection.klass
+      process_habtm_join_table(
+        parent_ids,
+        reflection.join_table,
+        reflection.foreign_key,
+        reflection.association_foreign_key,
+        reflection.klass,
+        nested_deps,
+        batch_size,
+        &block
+      )
+    end
+
+    def process_habtm_join_table(source_ids, join_table, foreign_key, association_foreign_key, klass, nested_deps, batch_size, &block)
       connection = klass.connection
 
-      parent_ids.each_slice(batch_size) do |id_batch|
-        sql = ActiveRecord::Base.sanitize_sql_array([
-          "SELECT #{connection.quote_column_name(foreign_key)}, #{connection.quote_column_name(association_foreign_key)} " \
-          "FROM #{connection.quote_table_name(join_table)} " \
-          "WHERE #{connection.quote_column_name(foreign_key)} IN (?)",
-          id_batch
-        ])
-        join_rows = connection.select_all(sql).to_a
+      source_ids.each_slice(batch_size) do |id_batch|
+        join_rows = query_join_table(connection, join_table, foreign_key, association_foreign_key, id_batch)
 
-        join_records = join_rows.map do |row|
-          record_id = row[foreign_key.to_s]
-          assoc_id = row[association_foreign_key.to_s]
-          join_key = "#{join_table}_#{record_id}_#{assoc_id}"
-
-          next if @seen_records[join_key]
-          @seen_records[join_key] = true
-
-          {
-            table_name: join_table,
-            values: {
-              foreign_key => record_id,
-              association_foreign_key => assoc_id
-            }
-          }
-        end.compact
-
+        join_records = build_join_records(join_rows, join_table, foreign_key, association_foreign_key)
         yield join_records if join_records.any?
 
         assoc_ids = join_rows.map { |row| row[association_foreign_key.to_s] }.compact.uniq
+        next if assoc_ids.empty?
+
         batch_find(klass.where(klass.primary_key => assoc_ids), batch_size) do |batch|
-          new_records = batch.reject { |r| seen?(r) }
-          new_records.each { |r| mark_seen(r) }
-
-          yield new_records if new_records.any?
-
-          traverse_batch_associations(new_records, nested_deps, batch_size, &block) if nested_deps.any?
+          emit_and_traverse(batch, nested_deps, batch_size, &block)
         end
       end
+    end
+
+    def query_join_table(connection, join_table, foreign_key, association_foreign_key, id_batch)
+      sql = ActiveRecord::Base.sanitize_sql_array([
+        "SELECT #{connection.quote_column_name(foreign_key)}, #{connection.quote_column_name(association_foreign_key)} " \
+        "FROM #{connection.quote_table_name(join_table)} " \
+        "WHERE #{connection.quote_column_name(foreign_key)} IN (?)",
+        id_batch
+      ])
+      connection.select_all(sql).to_a
+    end
+
+    def build_join_records(join_rows, join_table, foreign_key, association_foreign_key)
+      join_rows.map do |row|
+        record_id = row[foreign_key.to_s]
+        assoc_id = row[association_foreign_key.to_s]
+        join_key = "#{join_table}_#{record_id}_#{assoc_id}"
+
+        next if @seen_records[join_key]
+        @seen_records[join_key] = true
+
+        {
+          table_name: join_table,
+          values: {
+            foreign_key => record_id,
+            association_foreign_key => assoc_id
+          }
+        }
+      end.compact
     end
 
     def batch_find(relation, batch_size, &block)
@@ -305,6 +366,17 @@ module Polo
           offset += batch_size
         end
       end
+    end
+
+    def primary_keys(records)
+      records.map { |r| r.send(r.class.primary_key) }.compact.uniq
+    end
+
+    def emit_and_traverse(records, nested_deps, batch_size, &block)
+      new_records = records.reject { |r| seen?(r) }
+      new_records.each { |r| mark_seen(r) }
+      yield new_records if new_records.any?
+      traverse_batch_associations(new_records, nested_deps, batch_size, &block) if nested_deps.any?
     end
 
     def record_key(record)
