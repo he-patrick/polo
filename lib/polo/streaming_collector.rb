@@ -332,9 +332,12 @@ module Polo
     end
 
     def build_join_records(join_rows, join_table, foreign_key, association_foreign_key)
-      join_rows.map do |row|
+      join_rows.filter_map do |row|
         record_id = row[foreign_key.to_s]
         assoc_id = row[association_foreign_key.to_s]
+
+        next if record_id.nil? || assoc_id.nil?
+
         join_key = "#{join_table}_#{record_id}_#{assoc_id}"
 
         next if @seen_records[join_key]
@@ -347,24 +350,43 @@ module Polo
             association_foreign_key => assoc_id
           }
         }
-      end.compact
+      end
     end
 
     def batch_find(relation, batch_size, &block)
-      klass = relation.klass
-      primary_key = klass.primary_key
-
-      if primary_key.present? && klass.column_names.include?(primary_key.to_s)
+      if can_use_find_in_batches?(relation.klass)
         relation.find_in_batches(batch_size: batch_size, &block)
       else
-        offset = 0
-        loop do
-          batch = relation.limit(batch_size).offset(offset).to_a
-          break if batch.empty?
-          yield batch
-          break if batch.size < batch_size
-          offset += batch_size
-        end
+        offset_based_batch_find(relation, batch_size, &block)
+      end
+    end
+
+    # Check if we can safely use find_in_batches by verifying the primary key
+    def can_use_find_in_batches?(klass)
+      @find_in_batches_cache ||= {}
+      return @find_in_batches_cache[klass] if @find_in_batches_cache.key?(klass)
+
+      @find_in_batches_cache[klass] = check_primary_key_exists?(klass)
+    end
+
+    def check_primary_key_exists?(klass)
+      primary_key = klass.primary_key
+      return false if primary_key.blank?
+
+      # Query the database schema to verify the column exists
+      connection = klass.connection
+      actual_columns = connection.columns(klass.table_name).map(&:name)
+      actual_columns.include?(primary_key.to_s)
+    end
+
+    def offset_based_batch_find(relation, batch_size, &block)
+      offset = 0
+      loop do
+        batch = relation.limit(batch_size).offset(offset).to_a
+        break if batch.empty?
+        yield batch
+        break if batch.size < batch_size
+        offset += batch_size
       end
     end
 
